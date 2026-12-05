@@ -1,0 +1,22 @@
+# Python / Node caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+pylibs/
+node_modules/
+
+# Runtime & personal data (never commit financial reports or local outputs)
+sources/
+outputs/
+scratch/
+*.pdf
+*.png
+*.html
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,3 @@
+# Python 3.10+ 所需第三方依赖（仅 PDF 直读解析与 PDF 验收需要；巨潮取数和 HTML 渲染零依赖）
+pypdfium2>=4.0.0
+pillow>=10.0.0
