@@ -10,6 +10,7 @@
 用法：
   python fetch_events.py <seDate> <searchkey> <outdir> [max_pages]
 """
+import argparse
 import json
 import os
 import sys
@@ -18,19 +19,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_cninfo as fc  # noqa: E402
 
 
-def main(se_date, searchkey, outdir, max_pages=8):
+def main(se_date, searchkey, outdir, max_pages=8, code=None):
     rows = fc.fetch(searchkey, se_date, '', max_pages=max_pages)
-    # fetch() 只返回规范化后的字段，去掉重复标题+日期的组合
+    rows = fc.issuer(rows, searchkey, code)
     seen, uniq = set(), []
     for r in rows:
-        key = (r['date'], r['title'])
+        key = r['announcementId'] or (r['date'], r['title'], r['adjunctUrl'])
         if key in seen:
             continue
         seen.add(key)
         uniq.append(r)
     os.makedirs(outdir, exist_ok=True)
-    with open(os.path.join(outdir, 'index.json'), 'w', encoding='utf-8') as f:
-        json.dump(uniq, f, ensure_ascii=False, indent=1)
+    fc.write_atomic(os.path.join(outdir, 'events.json'), json.dumps(uniq, ensure_ascii=False, indent=1).encode())
     for r in sorted(uniq, key=lambda x: x['date']):
         print(f"{r['date']}  {r['title']}")
         print(f"          {r['adjunctUrl']}")
@@ -38,5 +38,12 @@ def main(se_date, searchkey, outdir, max_pages=8):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2], sys.argv[3],
-         int(sys.argv[4]) if len(sys.argv) > 4 else 8)
+    parser = argparse.ArgumentParser()
+    for arg in ('se_date','searchkey','outdir'):
+        parser.add_argument(arg)
+    parser.add_argument('max_pages', nargs='?', type=int, default=8)
+    parser.add_argument('--code')
+    parser.add_argument('--column', default=fc.COLUMN)
+    args = vars(parser.parse_args())
+    fc.COLUMN = args.pop('column')
+    main(**args)

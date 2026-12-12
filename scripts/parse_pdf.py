@@ -2,7 +2,7 @@
 """直接从 A 股定期报告 PDF 原生文字层提取财务主表、定向检索附注、直出审计报告或按页转图。
 
 设计原则：
-  - 零中转：直接读 PDF（基于同级 pylibs 自带的 pypdfium2），彻底淘汰 markitdown 全本转 .md。
+  - 零中转：直接读 PDF（基于 pypdfium2），彻底淘汰 markitdown 全本转 .md。
   - 坐标列对齐：遇到单列数字行（例如仅期末或仅期初有数），按表头 x 坐标精准归列，避免串列。
   - 内置恒等式自检：抽出主表后自动核验 资产总计 == 负债合计 + 所有者权益合计，报错即提示回核页码。
   - 按需多模态：仅对扫描页、图表页或自检不平的 1-2 页渲染 PNG 供视觉核对。
@@ -15,6 +15,8 @@
   python parse_pdf.py <in.pdf> render <页码1,页码2> <输出目录>
 """
 import argparse
+import hashlib
+import financials as fin
 import json
 import os
 import re
@@ -109,7 +111,7 @@ def locate_statement_pages(pdf):
 
 def parse_single_statement(pdf, start_page, end_page, target_key):
     """解析单张财务主表，返回 {unit, columns, rows: [(label, [v1, v2, ...])], page_range}。"""
-    unit = '元'
+    unit = None
     col_headers = []
     col_centers = []
     rows = []
@@ -137,14 +139,14 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
 
             u_m = UNIT_RE.search(stripped)
             if u_m and len(stripped) < 30:
-                unit = u_m.group(1)
+                unit = u_m.group(1).removeprefix('人民币').split('币种')[0]
                 continue
 
             if PAGE_NOISE_RE.search(stripped):
                 continue
 
             # 识别表头行（如“项目 期末余额 期初余额”或“项目 2025年度 2024年度”）
-            if stripped.startswith('项目') and ('余额' in stripped or '年度' in stripped or '本期' in stripped or '金额' in stripped):
+            if stripped.startswith('项目') and ('余额' in stripped or '年度' in stripped or '本期' in stripped or '金额' in stripped or re.search(r'\d{4}\s*年', stripped)):
                 toks = token_x_positions(tp, start_idx, raw_line)
                 # 合并类似 "2025" + "年度" 或 "2025年" + "12月31日" 的相邻表头
                 merged_cols = []
@@ -157,7 +159,7 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
                     else:
                         merged_cols.append((tok, xl, xr))
                 if merged_cols and not col_headers:
-                    col_headers = [c[0] for c in merged_cols]
+                    col_headers = [fin.header(c[0]) for c in merged_cols]
                     col_centers = [((c[1] + c[2]) / 2.0) if (c[1] is not None and c[2] is not None) else None for c in merged_cols]
                 continue
 
@@ -213,6 +215,19 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
 
 def _looks_like_continuation(prev_text, cur_text):
     """判断 cur_text 是否是 prev_text 被换行折断的后半段。"""
+    if prev_text.endswith('净利润') and cur_text.startswith('（净亏损以'):
+        return True
+    joined = prev_text + cur_text
+    if joined in {
+        '购建固定资产、无形资产和其他长期资产支付的现金',
+        '购建固定资产、无形资产和其他长期资产所支付的现金',
+        '处置固定资产、无形资产和其他长期资产收回的现金净额',
+    }:
+        return True
+    if (
+        prev_text.endswith('现金等价物的') and cur_text == '影响'
+    ):
+        return True
     if len(prev_text) >= 14 and not prev_text.endswith(('）', ')')) and (
         cur_text.startswith(('的', '现金', '额', '润', '失', '益', '产', '债', '金'))
         or ('（' in prev_text and '）' not in prev_text)
@@ -238,18 +253,13 @@ def _align_nums(tp, start_idx, raw_line, num_parts, col_centers):
     aligned = [None] * n_cols
     for (tok, xl, xr), val in zip(num_toks, clean_nums):
         if xl is None or xr is None:
-            continue
+            return clean_nums
         cx = (xl + xr) / 2.0
-        # 找最近的可用列
-        best_col = min(range(n_cols), key=lambda idx: abs(col_centers[idx] - cx))
-        if aligned[best_col] is None:
-            aligned[best_col] = val
-        else:
-            # 冲突时找次近空列
-            empties = [idx for idx in range(n_cols) if aligned[idx] is None]
-            if empties:
-                alt = min(empties, key=lambda idx: abs(col_centers[idx] - cx))
-                aligned[alt] = val
+        nearest = sorted(range(n_cols), key=lambda j: abs(col_centers[j]-cx))
+        j = nearest[0]
+        if aligned[j] is not None or abs(col_centers[j]-cx) >= abs(col_centers[j]-col_centers[nearest[1]])/2:
+            return clean_nums  # length mismatch forces review
+        aligned[j] = val
     return aligned
 
 
@@ -274,55 +284,8 @@ def _finalize_table(unit, col_headers, rows, p_start, p_end):
     }
 
 
-def verify_identities(tables):
-    """自动执行资产负债表主恒等式校验。"""
-    checks = []
-    for scope, title in [('consolidated_资产负债表', '合并资产负债表'), ('parent_资产负债表', '母公司资产负债表')]:
-        tbl = tables.get(scope)
-        if not tbl:
-            continue
-        rows = tbl['rows']
-        assets = _pick_first_float(rows, ['资产总计'])
-        liab = _pick_first_float(rows, ['负债合计'])
-        equity = _pick_first_float(rows, ['所有者权益合计', '股东权益合计'])
-        liab_eq = _pick_first_float(rows, ['负债和所有者权益总计', '负债和股东权益总计'])
-        if assets is not None and liab_eq is not None:
-            diff = abs(assets - liab_eq)
-            pct = (diff / abs(assets) * 100) if assets else 0.0
-            checks.append({
-                'table': title,
-                'rule': '资产总计 == 负债和所有者权益总计',
-                'lhs': assets,
-                'rhs': liab_eq,
-                'diff': round(diff, 2),
-                'ok': pct <= 0.02,
-            })
-        if assets is not None and liab is not None and equity is not None:
-            rhs = liab + equity
-            diff = abs(assets - rhs)
-            pct = (diff / abs(assets) * 100) if assets else 0.0
-            checks.append({
-                'table': title,
-                'rule': '资产总计 == 负债合计 + 所有者权益合计',
-                'lhs': assets,
-                'rhs': round(rhs, 2),
-                'diff': round(diff, 2),
-                'ok': pct <= 0.02,
-            })
-    return checks
-
-
-def _pick_first_float(rows, keys):
-    for k in keys:
-        vals = rows.get(k)
-        if vals:
-            for v in vals:
-                if v is not None:
-                    try:
-                        return float(v)
-                    except ValueError:
-                        pass
-    return None
+def verify_identities(tables, require_parent=False):
+    return fin.validate(tables, require_parent)
 
 
 def cmd_statements(pdf, args):
@@ -337,18 +300,27 @@ def cmd_statements(pdf, args):
         next_p = ordered[i + 1][1] if i + 1 < len(ordered) else min(start_p + 6, len(pdf) - 1)
         tables[key] = parse_single_statement(pdf, start_p, next_p, key)
 
-    checks = verify_identities(tables)
+    require_parent = args.require_parent or '年度报告' in Path(args.pdf).stem
+    checks = verify_identities(tables, require_parent)
+    status = fin.overall(checks)
+    consolidated = {k:v for k,v in tables.items() if k.startswith('consolidated_')}
+    group_status = fin.overall(fin.validate(consolidated))
+    code = {'PASS':0, 'FAIL':2, 'UNVERIFIED':3}[status]
     payload = {
         'source': str(Path(args.pdf).resolve()),
+        'source_sha256': hashlib.sha256(Path(args.pdf).read_bytes()).hexdigest(),
         'total_pages': len(pdf),
         'tables': tables,
         'identity_checks': checks,
+        'status': status,
+        'consolidated_status': group_status,
+        'metrics': fin.metrics(consolidated) if group_status == 'PASS' and status != 'FAIL' else None,
     }
 
     if args.json:
         out_path = Path(args.json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
         print(f'已导出结构化主表 JSON：{out_path}（共 {len(tables)} 张表）')
 
     if args.grep:
@@ -358,9 +330,7 @@ def cmd_statements(pdf, args):
                 if pat in label:
                     v_str = '  '.join(str(v) if v is not None else '-' for v in vals)
                     print(f'{k:24} [{tbl["unit"]}] {label}: {v_str}')
-        return 0
-
-    if args.text:
+    elif args.text:
         for k, tbl in tables.items():
             print(f'\n=== {k} (第 {tbl["pages"][0]}-{tbl["pages"][1]} 页, 单位: {tbl["unit"]}, 列: {tbl["columns"]}) ===')
             for label, vals in tbl['rows'].items():
@@ -373,12 +343,11 @@ def cmd_statements(pdf, args):
         for k, tbl in tables.items():
             print(f'| {k} | {tbl["pages"][0]}-{tbl["pages"][1]} | {tbl["unit"]} | {", ".join(tbl["columns"])} | {len(tbl["rows"])} |')
 
-    if checks:
-        print('\n恒等式校验：')
-        for c in checks:
-            mark = 'PASS' if c['ok'] else 'FAIL'
-            print(f'  [{mark}] {c["table"]} | {c["rule"]} | 差额={c["diff"]}')
-    return 0
+    print(f'校验状态 {status}')
+    for c in checks:
+        if c['status'] != 'PASS':
+            print(json.dumps(c, ensure_ascii=False), file=sys.stderr)
+    return code
 
 
 def cmd_audit(pdf, args):
@@ -400,7 +369,7 @@ def cmd_audit(pdf, args):
     for p in range(audit_start, min(audit_start + 4, n)):
         txt = pdf[p].get_textpage().get_text_range() or ''
         print(f'\n--- 第 {p + 1} 页 ---')
-        if p > audit_start and '合并资产负债表' in txt:
+        if p > audit_start and any(HEAD_RE.match(line.strip()) for line in txt.splitlines()):
             idx = txt.find('二、财务报表')
             print(txt[:idx] if idx > 0 else txt[:1500])
             break
@@ -471,6 +440,7 @@ def main():
     sub = parser.add_subparsers(dest='cmd', required=True)
 
     p_st = sub.add_parser('statements', help='抽取 6 张财务主表并做恒等式自检')
+    p_st.add_argument('--require-parent', action='store_true', help='要求同时有母公司三表')
     p_st.add_argument('--json', help='导出结构化 JSON 路径')
     p_st.add_argument('--text', action='store_true', help='打印全量紧凑文本')
     p_st.add_argument('--grep', help='按科目名关键词筛选打印')

@@ -7,8 +7,10 @@
 // 说明：页脚通过 Page.printToPDF 的 footerTemplate 注入，因此必须走 CDP —— Chrome 命令行
 // 的 --print-to-pdf 无法自定义页眉页脚（只能全有或全无）。
 
+import { pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import { spawn, execSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 function detectBrowser() {
@@ -59,15 +61,16 @@ const HTML = resolve(arg('html'));
 const PDF = resolve(arg('pdf'));
 const PNG_DIR = arg('png-dir', null);
 const SHOTS = arg('shots', '').split('|').map((s) => s.trim()).filter(Boolean);
-const PORT = Number(arg('port', '9333'));
-const DOC_TITLE = arg('title', '');
+let PORT = Number(arg('port', '0'));
+const DOC_TITLE = arg('title', '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitForDevtools(timeoutMs = 30000) {
+async function waitForDevtools(userDataDir, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
+      if (!PORT) PORT = Number(readFileSync(resolve(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
       const r = await fetch(`http://127.0.0.1:${PORT}/json/version`);
       if (r.ok) return await r.json();
     } catch { /* 还没起来 */ }
@@ -103,7 +106,7 @@ class Cdp {
           this.pending.delete(id);
           reject(new Error(`CDP 超时: ${method}`));
         }
-      }, 120000);
+      }, 120000).unref();
     });
   }
   async waitEvent(method, timeoutMs = 60000) {
@@ -121,8 +124,8 @@ const FOOTER = `<div style="width:100%;box-sizing:border-box;padding:4px 15mm 0;
 <span>${DOC_TITLE}</span><span>第 <span class="pageNumber"></span> 页 / 共 <span class="totalPages"></span> 页</span></div>`;
 
 async function main() {
-  const userDataDir = resolve(dirname(PDF), 'tools', '.chrome-cdp-tmp');
-  mkdirSync(userDataDir, { recursive: true });
+  mkdirSync(dirname(PDF), { recursive: true });
+  const userDataDir = mkdtempSync(resolve(tmpdir(), 'report-cdp-'));
 
   const chrome = spawn(CHROME, [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
@@ -132,7 +135,7 @@ async function main() {
 
   let ws;
   try {
-    await waitForDevtools();
+    await waitForDevtools(userDataDir);
 
     // 新建一个标签页（新版 Chrome 要求 PUT）
     let created;
@@ -154,9 +157,9 @@ async function main() {
       width: 900, height: 1200, deviceScaleFactor: 2, mobile: false,
     });
 
-    const url = 'file:///' + HTML.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
-    await cdp.send('Page.navigate', { url });
-    await cdp.waitEvent('Page.loadEventFired');
+    const url = pathToFileURL(HTML).href;
+    const nav = await cdp.send('Page.navigate', { url });
+    if (nav.errorText || !await cdp.waitEvent('Page.loadEventFired')) throw new Error(nav.errorText || '加载超时');
     await sleep(1200); // 等字体与排版稳定
 
     // 1) 生成 PDF（边距与 CSS @page 保持一致：16mm / 15mm / 20mm）
@@ -205,7 +208,7 @@ async function main() {
     try { if (ws) ws.close(); } catch { /* ignore */ }
     try { chrome.kill(); } catch { /* ignore */ }
     await sleep(400);
-    try { rmSync(resolve(dirname(PDF), 'tools', '.chrome-cdp-tmp'), { recursive: true, force: true }); } catch { /* ignore */ }
+    try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* ignore */ }
   }
 }
 

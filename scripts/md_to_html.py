@@ -64,6 +64,8 @@ def render_table(rows, out):
         f'<th class="{align[i]}">{inline(c)}</th>' for i, c in enumerate(header)) + '</tr></thead>')
     out.append('<tbody>')
     for r in body:
+        if len(r) != ncol:
+            raise ValueError(f'表格列数不一致 {r}')
         cells = ''.join(
             f'<td class="{align[i]}">{inline(r[i]) if i < len(r) else ""}</td>'
             for i in range(ncol))
@@ -76,6 +78,11 @@ def convert(md):
     out, i, n = [], 0, len(lines)
     while i < n:
         line = lines[i]
+
+        if line.strip() == '<!-- PAGE_BREAK_AFTER_SUMMARY -->':
+            out.append('<div class="summary-end"></div>')
+            i += 1
+            continue
 
         if line.strip().startswith('```'):
             i += 1
@@ -136,19 +143,34 @@ def convert(md):
 
         buf = [line]
         i += 1
-        while i < n and lines[i].strip() and not re.match(
+        while i < n and lines[i].strip() and lines[i].strip() != '<!-- PAGE_BREAK_AFTER_SUMMARY -->' and not re.match(
                 r'^(#{1,6}\s|\s*>|\s*([-*+]|\d+\.)\s|\s*```)', lines[i]) and not (
                 '|' in lines[i] and i + 1 < n and is_sep_row(lines[i + 1])):
             buf.append(lines[i])
             i += 1
         out.append('<p>' + '<br>'.join(inline(b) for b in buf) + '</p>')
-    return '\n'.join(out)
+    body = '\n'.join(out)
+    marker = '<div class="summary-end"></div>'
+    if marker in body:
+        if body.count(marker) != 1:
+            raise ValueError('摘要分页标记重复')
+        summary, detail = body.split(marker)
+        return '<section class="summary">' + summary + '</section><section class="detail">' + detail + '</section>'
+    return body
 
 
 CSS = """
 /* 页边距用 CSS @page 显式声明：Chrome 会优先采用它，生成端再传一份相同的值兜底。
    下边距留 20mm 给页脚页码。 */
 @page { size: A4; margin: 16mm 15mm 20mm 15mm; }
+.detail { break-before: page; page-break-before: always; }
+.summary { font-size: 9pt; line-height: 1.33; }
+.summary h2 { margin: 4px 0; font-size: 12pt; }
+.summary h3 { margin: 6px 0 2px; font-size: 10pt; }
+.summary p, .summary ul, .summary li, .summary table, .summary blockquote { margin-top: 2px; margin-bottom: 2px; }
+.summary td, .summary th { padding: 2px 4px; }
+.summary hr { display: none; }
+.summary table { font-size: 8pt; line-height: 1.28; }
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body {
@@ -156,8 +178,8 @@ body {
   font-size: 10.2pt; line-height: 1.62; color: #1c2530; margin: 0;
 }
 .doc-head { border-bottom: 3px solid #1f4e79; padding-bottom: 10px; margin-bottom: 18px; }
-h1 { font-size: 19pt; color: #14375c; margin: 0 0 8px; line-height: 1.34; }
-.meta { font-size: 8.8pt; color: #55636f; line-height: 1.75; }
+h1 { font-size: 17pt; color: #14375c; margin: 0 0 8px; line-height: 1.34; }
+.meta { font-size: 8.8pt; color: #55636f; line-height: 1.42; }
 .meta b { color: #14375c; }
 h2 {
   font-size: 14pt; color: #14375c; margin: 26px 0 10px; padding: 6px 0 6px 10px;
@@ -244,6 +266,13 @@ def main(src, dst):
             idx += 1
     body_lines = lines[idx:]
 
+    marker = '<!-- PAGE_BREAK_AFTER_SUMMARY -->'
+    if marker in body_lines:
+        for pos in (body_lines.index(marker) + 1, 0):
+            while pos < len(body_lines) and not body_lines[pos].strip():
+                pos += 1
+            if pos < len(body_lines) and body_lines[pos].strip() == '---':
+                body_lines.pop(pos)
     head = ['<div class="doc-head">', f'<h1>{inline(title)}</h1>']
     if head_meta:
         head.append('<div class="meta">' + '<br>'.join(inline(h) for h in head_meta) + '</div>')

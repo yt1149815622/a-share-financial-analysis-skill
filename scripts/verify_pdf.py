@@ -1,80 +1,82 @@
-r"""校验生成的 PDF：页数、页脚页码是否真的渲染出来、是否有内容溢出可打印区域，并逐页导出 PNG 供目视检查。
-
-用法：
-  python scripts/verify_pdf.py "<pdf路径>" <输出PNG目录> [缩放比]
-"""
-import os
+"""Check actual page size, body bounds, pagination and report sections."""
+import argparse
+import re
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pylibs'))
+sys.path.insert(0, str(Path(__file__).resolve().parent/'pylibs'))
 import pypdfium2 as pdfium
 
-# A4 与本次生成参数（毫米 → 点）。与 tools/md_to_html.py 的 @page 保持一致。
-A4_W, A4_H = 595.276, 841.89
-MM = 72 / 25.4
-MARGIN = dict(left=15 * MM, right=15 * MM, top=16 * MM, bottom=20 * MM)
-CONTENT_RIGHT = A4_W - MARGIN['right']
-CONTENT_BOTTOM = A4_H - MARGIN['bottom']
+MM = 72/25.4
+SUMMARY = '一页纸结论速览'
+DETAIL = '〇、数据来源'
+END = '5.初步投资适配度评级与关键跟踪项'
 
 
-def main(pdf_path, png_dir, scale=1.6):
-    pdf = pdfium.PdfDocument(pdf_path)
-    n = len(pdf)
-    os.makedirs(png_dir, exist_ok=True)
+def compact(s):
+    return re.sub(r'\s+', '', s)
 
-    print(f'文件: {pdf_path}')
-    print(f'字节: {os.path.getsize(pdf_path):,}')
-    print(f'页数: {n}')
-    print()
-    print('| 页 | 字符数 | 页脚页码 | 正文最右(x) | 含页脚最右 | 正文横向溢出 |')
-    print('|---|---|---|---|---|---|')
 
-    overflow_pages = []
-    footer_missing = []
-    for i in range(n):
+def verify(pdf, png_dir=None, scale=1.6, report=True):
+    problems, bodies = [], []
+    if png_dir:
+        Path(png_dir).mkdir(parents=True, exist_ok=True)
+    for i in range(len(pdf)):
         page = pdf[i]
+        w, h = page.get_size()
         tp = page.get_textpage()
-        text = tp.get_text_range()
-
-        has_footer = ('第' in text and '共' in text and '页' in text)
-
-        body_max_x = 0.0     # 只统计位于下边距之上的字符，把页脚排除在外
-        all_max_x = 0.0
+        body = compact(tp.get_text_bounded(0, 20*MM, w, h))
+        footer = compact(tp.get_text_bounded(0, 0, w, 20*MM))
+        bodies.append(body)
+        def flag(msg):
+            problems.append(f'第{i+1}页 {msg}')
+        if abs(w-210*MM)>2 or abs(h-297*MM)>2:
+            flag('非 A4')
+        if not body:
+            flag('空白或正文不可读')
+        if not footer.endswith(f'第{i+1}页/共{len(pdf)}页'):
+            flag('缺少正确页码')
+        if not re.fullmatch(r'.*第\d+页/共\d+页',footer) or '页/共' in body:
+            flag('页脚位置异常')
         try:
-            for c in range(tp.count_chars()):
-                box = tp.get_charbox(c)
-                if not box:
+            for j in range(tp.count_chars()):
+                l,b,r,t = tp.get_charbox(j)
+                if r<=l or t<=b:
                     continue
-                l, b, r, t = box
-                all_max_x = max(all_max_x, r)
-                if (A4_H - b) < CONTENT_BOTTOM:
-                    body_max_x = max(body_max_x, r)
-        except Exception:
-            pass
-
-        # 容差 5pt：右对齐单元格最右字形的 charbox 含字宽推进量，墨迹仍在边界内
-        over = body_max_x > CONTENT_RIGHT + 5
-        if over:
-            overflow_pages.append(i + 1)
-        if not has_footer:
-            footer_missing.append(i + 1)
-
-        print(f'| {i+1} | {len(text)} | {"有" if has_footer else "**无**"} | '
-              f'{body_max_x:.1f} | {all_max_x:.1f} | {"**是**" if over else "否"} |')
-
-    print()
-    print(f'可打印区右边界 = {CONTENT_RIGHT:.1f} pt；下边界 = {CONTENT_BOTTOM:.1f} pt')
-    print(f'横向溢出页: {overflow_pages or "无"}')
-    print(f'缺页脚页: {footer_missing or "无"}')
-
-    for i in range(n):
-        img = pdf[i].render(scale=scale).to_pil()
-        out = os.path.join(png_dir, f'pdf_p{i+1:02d}.png')
-        img.save(out)
-    print(f'\n已导出 {n} 张页面 PNG 到 {png_dir}')
-    return 0 if not overflow_pages and not footer_missing else 2
+                if t<=20*MM-5:
+                    # Footer is separate from the printable body.
+                    if b < 0 or t > 16*MM:
+                        flag('下边距异常')
+                        break
+                    continue
+                if l<15*MM-5 or r>w-15*MM+5 or b<20*MM-5 or t>h-16*MM+5:
+                    flag(f'正文越界 ({l:.1f}, {b:.1f}, {r:.1f}, {t:.1f})')
+                    break
+        except Exception as exc:
+            flag(f'字符边界无法核验 {exc}')
+        if png_dir:
+            page.render(scale=scale).to_pil().save(Path(png_dir)/f'pdf_p{i+1:02d}.png')
+    if not bodies:
+        problems.append('无页面')
+    if report and (len(bodies)<2 or not all(s in bodies[0] for s in [SUMMARY, END])
+                   or DETAIL in bodies[0] or not bodies[1].startswith(DETAIL)):
+        problems.append('首页摘要不完整或正文未从第 2 页开始')
+    return problems
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1], sys.argv[2],
-                  float(sys.argv[3]) if len(sys.argv) > 3 else 1.6))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('pdf')
+    parser.add_argument('png_dir', nargs='?')
+    parser.add_argument('scale', type=float, nargs='?', default=1.6)
+    parser.add_argument('--generic', action='store_true', help='通用 PDF 不校验财报章节')
+    args = parser.parse_args()
+    pdf = pdfium.PdfDocument(args.pdf)
+    try:
+        errors = verify(pdf, args.png_dir, args.scale, not args.generic)
+        print(f'{len(pdf)} 页，自动检查异常 {len(errors)} 项')
+        for error in errors:
+            print(error)
+        sys.exit(2 if errors else 0)
+    finally:
+        pdf.close()
