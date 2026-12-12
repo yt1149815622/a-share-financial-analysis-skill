@@ -1,0 +1,44 @@
+{
+  "tasks": {
+    "quick": ["debt","net","cfo","cash_ratio"],
+    "standard": ["debt","revenue","net","gross","cash_ratio","collection","cfo","fcf","ar","sales_rate","rd_rate"],
+    "deep": ["debt","revenue","net","gross","margin","cash_ratio","collection","cfo","fcf","ar","sales_rate","rd_rate","inventory"],
+    "profit": ["revenue","net","gross","margin","sales_rate","rd_rate"],
+    "cash": ["net","cfo","cash_ratio","fcf","collection"],
+    "ratio": ["cash_ratio"],
+    "debt": ["debt"]
+  },
+  "industries": {
+    "banking": {"financial":true,"keywords":["商业银行","银行股份有限公司","銀行股份有限公司"],"review":["净息差","不良率","拨备","资本充足率"]},
+    "insurance":{"financial":true,"keywords":["保险股份有限公司","保险集团","保险（集团）"],"review":["偿付能力","新业务价值","承保质量"]},
+    "securities":{"financial":true,"keywords":["证券股份有限公司","证券有限责任公司"],"review":["净资本","自营风险","杠杆"]},
+    "gaming":{"keywords":["网络游戏","移动游戏","游戏发行"],"required":["sales_rate","rd_rate"],"conditional":["inventory"],"review":["买量回报","产品生命周期","递延收入"]},
+    "consumer":{"keywords":["白酒","食品饮料"],"required":["collection","gross"],"diagnostic_only":["inventory"],"review":["渠道库存","动销与收款"]},
+    "biotech":{"keywords":["创新药","临床试验"],"required":["rd_rate","fcf"],"diagnostic_only":["margin","cash_ratio"],"review":["研发里程碑","资金跑道与授权收入"]},
+    "healthcare":{"keywords":["医药制造","中药饮片"],"review":["销售渠道","应收账龄"]},
+    "resources":{"keywords":["煤炭开采","煤炭生产","矿产开采"],"required":["fcf"],"diagnostic_only":["margin"],"review":["单位成本","周期位置"]},
+    "utilities":{"keywords":["水力发电","电力生产"],"required":["fcf"],"diagnostic_only":["debt"],"review":["资本开支","偿债与分红"]},
+    "manufacturing":{"keywords":["设备制造","生产制造"],"required":["inventory","ar"],"review":["产能利用率","存货及应收账龄"]},
+    "other":{"review":["核实主营业务与指标适用范围"]},
+    "unknown":{"disabled":["inventory","sales_rate","rd_rate"],"review":["分类未确认，限通用核查"]}
+  },
+  "tags":{
+    "asset_light":{"conditional":["inventory"]},
+    "cyclical":{"diagnostic_only":["margin"]},
+    "heavy_assets":{"diagnostic_only":["debt"]},
+    "distribution":{"required":["ar","collection"]},
+    "subscription":{"required":["collection"]},
+    "research":{"required":["rd_rate","fcf"],"diagnostic_only":["cash_ratio","margin"]},
+    "mature":{"required":["fcf"]},
+    "expansion":{"diagnostic_only":["cash_ratio"]}
+  },
+  "signals": {
+    "BS07":{"card":"balance-sheet-quality","terms":["短期借款","长期借款","受限资金","一年内到期"],"alternative":"核对融资期限、短债和可用现金"},
+    "AR01":{"card":"balance-sheet-quality","terms":["应收账款","账龄","坏账准备","期后回款"],"alternative":"核对账期、季节性与合并范围变更"},
+    "CF02":{"card":"cashflow-portrait-and-fcf","terms":["经营活动产生的现金流量净额","经营性应收","经营性应付","现金流量表补充资料"],"alternative":"核对备货、税款与付款节奏"},
+    "RD03":{"card":"income-statement-quality","terms":["研发投入","研发费用","开发支出","资本化"],"alternative":"核对研发阶段变化与成果转化"},
+    "PL04":{"card":"income-statement-quality","terms":["销售费用","营业成本","税金及附加","投资收益","资产减值"],"alternative":"核对产品结构及非经常性项目"},
+    "AU05":{"card":"audit-gate-and-governance","terms":["审计意见","保留意见","持续经营重大不确定性","无法表示意见","否定意见"],"alternative":"区分意见类型、适用范围和已确认事实"},
+    "ID06":{"card":"stock-type-routing","terms":["主营业务","业务概要","分行业","分产品","收入构成","重大资产重组"],"alternative":"比较收入、利润和风险贡献"}
+  }
+}

@@ -18,7 +18,57 @@ pip install -r a-share-financial-analysis/scripts/requirements.txt
 
 3. 如需使用**模式 B** 导出排版 A4 PDF，本机需具备 Node.js 22+ 以及 Chrome / Edge / Chromium（`scripts/html_to_pdf.mjs` 会自动探测，也可通过 `CHROME_PATH` 环境变量指定）。
 
-## 使用与验收
+## v2.8 快速上手
+
+从技能目录运行，建议指定工作区绝对路径作为 --root。使用已有部署副本时可跳过克隆。通用入口需要 pypdfium2，若工作区已随附可信的 projects/tools/pylibs，可在当前进程中将它加入 PYTHONPATH，或将依赖装入专用虚拟环境。
+
+```text
+python scripts/analyze.py 002555 --root <目录> --plan --industry gaming
+python scripts/analyze.py 002555 --root <目录> --name 三七互娱 --period 2024-annual --as-of 2025-05-01 --mode standard
+python scripts/analyze.py 002555 --root <目录> --offline --pdf <年报.pdf> --mode profit
+python scripts/analyze.py 002555 --root <目录> --resume --mode ratio
+python scripts/analyze.py 002555 --root <目录> --evidence PL04 CF02 ID06
+```
+
+- 默认 standard，也可选 quick、deep、profit、cash、debt、ratio。先根据用户的问题选范围。单点模式仅使用相关合并表校验，完整模式展示母公司独立状态。每次针对一份报告；无指定期间优先复用成功的本地查询，联网需要最新版本时用 --refresh。期间格式 YYYY-annual、YYYY-semi、YYYY-q1、YYYY-q3。代码检索可能不全，已知简称时同时传 --name。可加 --events 同查半年公告，离线或单点任务禁用。历史基准日只接受已知披露日，手工输入原件用 --disclosed YYYY-MM-DD 并自行核实版本。
+- --plan 不下载、不解析；--offline 禁止联网；--resume 恢复上次分析；--from validate 只复用校验过哈希的解析缓存，--from parse 能重建损坏的缓存。报告正文按页缓存，不发送给模型。请给不同任务或并行进程使用独立根目录，避免同代码的 last.json 相互覆盖。
+- 分类初判只提供候选。先用 --evidence ID06 查分部构成，再加 --industry gaming --model asset_light --lifecycle mature 临时指定，完整标签见 resources/applicability.json。若要保存，追加 --confirm "主营分部依据" --profile-pages 18 24 并注明 --verified-by model 或 user。只有用户明确确认才标 user。用户确认优先。更换原件或画像发生冲突须复核，不能把临时覆盖长期沿用。金融类仅提示专属核查项。
+- 输出 metrics 数组依次为科目、本期、比较期和实际 PDF 页码（从 1 开始）。货币按元或亿元显示，drivers 一律以元计。主表原值在 extracted.json，单位看 unit，日期看 columns，取数页看 row_pages。资产负债表比较期通常是年初，不得当作同比。归因仅解释数值关系，top 加 other_components 加 residual 等于目标变化。财报原件是外部输入，候选页码及摘录需另行核实。
+- 异常编号可用于 --evidence 一次提取多个主题。默认每主题至多三页，属于候选片段。收入与应收、研发与销售费率等阈值是研究线索。程序不自动判定造假或行业评级。未披露少数股东损益时保留未验证状态，若利润总额和所得税已勾稽，可引用独立校验的合并净利润，不能倒推出归属金额。
+
+### 修正与复核
+
+在根目录的代码子目录查 last.json，取 source.sha256 定位同名底稿文件夹。保留 extracted.json 原始结果。为单元格修正建立独立 JSON 数组，例如下方假设值，必须换成原件中实际字段。
+
+```json
+[{"sha256":"<原件完整SHA256>","table":"consolidated_资产负债表","row":"资产总计","column":"期末余额","before":"100","value":"110","page":87,"reason":"复核PDF原文确认"}]
+```
+
+用 --resume --corrections <修正.json> 复算。提交完整数组替代原修正集，空数组撤回。before 为原始字符串或 null，value 为原表单位下不带千分符的字符串。仅允许已有行、列，且哈希、原值、页码与理由匹配。结构错误需复核原页并修复解析器，不能靠填零通过。新修正仍导致恒等式失败时不保存。修正记录属于人工依据，勾稽通过不证明每一单元格准确。
+
+### 关键数字出稿
+
+在 Markdown 模板内用 `{{revenue_0}}`、`{{net_1}}`、`{{net_change}}` 等独立标记，支持的键见本次 metrics.json 内 facts。标记会带入期间、名称、方向（变化项）、数值与单位。缺失或被阻断的指标无法出稿。
+
+```text
+python scripts/analyze.py 002555 --root <目录> --render-report <模板.md>
+python scripts/analyze.py 002555 --root <目录> --render-report <模板.md> --check-report <已保存的报告.md>
+```
+
+第一条将稿件写到标准输出，保存为 UTF-8，第二条重算后比对整份文本。正文中的手写数字、分析和未标记字段仍须人工验证。不要将初始模板和实际交付稿指向同一路径。
+
+### 可复现基准
+
+按 tests/benchmark_cases.json 的 adjunctUrl 从 https://static.cninfo.com.cn/ 准备 6 份原件，分别命名为六位证券代码加 .pdf，脚本先检查 SHA-256。原件放在仓库外。五份非金融报告各核对三项金额、单位和页码，银行只检验分流。另检查历史审计信号、恢复前后的一致性。参考答案取自对应报告的合并主表，样本不能代表全市场。
+
+```text
+python tests/benchmark.py <样本目录> --skill <旧版技能目录> --output <基准.json>
+python tests/benchmark.py <样本目录> --output <复测.json>
+```
+
+parse_seconds 两版均使用独立进程提取主表。cold_seconds、warm_seconds 是统一入口第一次执行和恢复的本机耗时，不包含联网和模型推理。raw_chars 是完整主表 JSON 字符数，summary_chars 是程序默认摘要字符数。二者用途不同，不能用其比值推算实际 Token 或费用。
+
+## 原有命令与验收
 
 以下命令从技能目录运行。将示例输出目录替换为工作区按证券代码划分的目录。日期区间指公告披露日。不要把本地财报、密钥或研究底稿提交到仓库。
 

@@ -45,7 +45,7 @@ STOP_RE = re.compile(
     r'^\s*(?:[（(]?\s*(?:\d+|[一二三四五六七八九十]+)\s*[）)、.．]\s*)?'
     r'(?:合并|母公司)?\s*(?:所有者权益变动表|股东权益变动表|财务报表附注|三、公司基本情况)'
 )
-NUM_TOKEN_RE = re.compile(r'^-?[\d,]+(?:\.\d+)?$')
+NUM_TOKEN_RE = re.compile(r'^(?:[-−－]?\d[\d,]*(?:\.\d+)?|\(\d[\d,]*(?:\.\d+)?\)|-\*?|—)$')
 UNIT_RE = re.compile(r'单位[:：]\s*([^\s，,。]+)')
 PAGE_NOISE_RE = re.compile(
     r'^\d+(/\d+)?$|年度报告|半年度报告|季度报告|编制单位|法定代表人|主管会计工作负责人|会计机构负责人|公司负责人'
@@ -90,13 +90,15 @@ def token_x_positions(tp, line_start_idx, raw_line):
     return res
 
 
-def locate_statement_pages(pdf):
+def locate_statement_pages(pdf, pages=None):
     """扫描整本 PDF，按表头首次出现位置定位 6 张主表起止页。"""
     n_pages = len(pdf)
     hits = {}
     # 跳过前几页目录（目录页通常同时出现多张表且带页码点线）
     for idx in range(n_pages):
         txt = pdf[idx].get_textpage().get_text_range() or ''
+        if pages is not None:
+            pages.append(txt)
         if '目录' in txt[:80] or '......' in txt or '……' in txt:
             continue
         # 审计报告正文第一段会提到“合并及母公司资产负债表”，不是独立行表头，HEAD_RE 不会误中
@@ -117,10 +119,14 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
     rows = []
     started = False
     pending_label = ''
-
+    notes = False
+    note_center = None
     for p_idx in range(start_page, min(end_page + 1, len(pdf))):
         lines_info, _ = extract_page_lines_with_x(pdf[p_idx])
-        for stripped, start_idx, raw_line, tp in lines_info:
+        skip = 0
+        for index, (stripped, start_idx, raw_line, tp) in enumerate(lines_info):
+            if index < skip:
+                continue
             m_head = HEAD_RE.match(stripped)
             if m_head:
                 key = f"{CN_MAP[m_head.group(1)]}_{m_head.group(2)}"
@@ -139,19 +145,31 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
 
             u_m = UNIT_RE.search(stripped)
             if u_m and len(stripped) < 30:
-                unit = u_m.group(1).removeprefix('人民币').split('币种')[0]
+                unit = u_m.group(1).removeprefix('人民币').split('币种')[0].rstrip(')）')
                 continue
 
             if PAGE_NOISE_RE.search(stripped):
                 continue
 
             # 识别表头行（如“项目 期末余额 期初余额”或“项目 2025年度 2024年度”）
-            if stripped.startswith('项目') and ('余额' in stripped or '年度' in stripped or '本期' in stripped or '金额' in stripped or re.search(r'\d{4}\s*年', stripped)):
+            if stripped == '附注':
+                dates = re.findall(r'\d{4}年\d{1,2}月\d{1,2}日', re.sub(r'\s+', '', ''.join(
+                    x[0] for x in lines_info[index+1:index+5])))
+                if len(dates)==2:
+                    if not col_headers:
+                        col_headers = [fin.header(x) for x in dates]
+                        col_centers = [None, None]
+                    notes = True
+                    skip = index+5
+                    continue
+            if stripped.startswith(('项目','附注 ')) and ('余额' in stripped or '年度' in stripped or '本期' in stripped or '金额' in stripped or re.search(r'\d{4}\s*年', stripped)):
+                notes = '附注' in stripped
                 toks = token_x_positions(tp, start_idx, raw_line)
                 # 合并类似 "2025" + "年度" 或 "2025年" + "12月31日" 的相邻表头
                 merged_cols = []
                 for tok, xl, xr in toks[1:]:
-                    if tok in ('附注',):
+                    if tok == '附注':
+                        note_center = (xl+xr)/2 if xl is not None and xr is not None else None
                         continue
                     if merged_cols and xl is not None and merged_cols[-1][2] is not None and (xl - merged_cols[-1][2]) < 12:
                         prev_t, prev_l, _ = merged_cols[-1]
@@ -164,6 +182,8 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
                 continue
 
             # 解析数据行：从右侧分离数字 token
+            if re.fullmatch(r'\d+\s*/\s*\d+',stripped):
+                continue
             parts = stripped.split()
             num_start = len(parts)
             for k in range(len(parts) - 1, -1, -1):
@@ -174,13 +194,23 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
 
             label_parts = parts[:num_start]
             num_parts = parts[num_start:]
+            if notes and label_parts and re.fullmatch(r'[一二三四五六七八九十]+、\d+(?:[（(]\d+[）)])?',label_parts[-1]):
+                label_parts.pop()
+            elif notes and num_parts and len(col_headers)==2 and re.fullmatch(r'\d{1,3}',num_parts[0]):
+                pos = token_x_positions(tp,start_idx,raw_line)[num_start]
+                if (note_center is not None and pos[1] is not None and pos[2] is not None
+                        and abs((pos[1]+pos[2])/2-note_center)<22):
+                    num_parts=num_parts[1:]
             label = ' '.join(label_parts).strip()
+            if num_parts and all(x in ('-','-*','—') for x in num_parts):
+                pending_label=''
+                continue
 
             # 纯数值行（极少数情况下折行导致数字在下一行）
             if not label and num_parts:
                 if pending_label:
                     aligned = _align_nums(tp, start_idx, raw_line, num_parts, col_centers)
-                    rows.append((pending_label, aligned))
+                    rows.append((pending_label, aligned, p_idx+1))
                     pending_label = ''
                 continue
 
@@ -208,16 +238,21 @@ def parse_single_statement(pdf, start_page, end_page, target_key):
                     label = pending_label + label
                 pending_label = ''
                 aligned = _align_nums(tp, start_idx, raw_line, num_parts, col_centers)
-                rows.append((label, aligned))
+                rows.append((label, aligned, p_idx+1))
 
     return _finalize_table(unit, col_headers, rows, start_page + 1, min(end_page + 1, len(pdf)))
 
 
 def _looks_like_continuation(prev_text, cur_text):
     """判断 cur_text 是否是 prev_text 被换行折断的后半段。"""
+    if ('（' in prev_text and '）' not in prev_text and '）' in cur_text) or (
+            cur_text.startswith('（或股东权益）') and prev_text.endswith('权益')):
+        return True
     if prev_text.endswith('净利润') and cur_text.startswith('（净亏损以'):
         return True
     joined = prev_text + cur_text
+    if '汇率变动' in prev_text and joined.endswith('汇率变动对现金及现金等价物的影响'):
+        return True
     if joined in {
         '购建固定资产、无形资产和其他长期资产支付的现金',
         '购建固定资产、无形资产和其他长期资产所支付的现金',
@@ -239,7 +274,12 @@ def _looks_like_continuation(prev_text, cur_text):
 
 def _align_nums(tp, start_idx, raw_line, num_parts, col_centers):
     """当列数少于表头列数时，利用 x 坐标将数字精准落入对应列，空列补 None。"""
-    clean_nums = [n.replace(',', '') for n in num_parts]
+    def number(n):
+        if n in ('-','-*','—'):
+            return None
+        n = n.replace(',', '').replace('−','-').replace('－','-')
+        return '-'+n[1:-1] if n.startswith('(') else n
+    clean_nums = [number(n) for n in num_parts]
     n_cols = len(col_centers)
     if n_cols == 0 or len(clean_nums) >= n_cols or any(c is None for c in col_centers):
         return clean_nums
@@ -265,7 +305,8 @@ def _align_nums(tp, start_idx, raw_line, num_parts, col_centers):
 
 def _finalize_table(unit, col_headers, rows, p_start, p_end):
     dedup = {}
-    for label, nums in rows:
+    row_pages = {}
+    for label, nums, page in rows:
         # 去掉前导冗余空格
         k = re.sub(r'\s+', '', label)
         if k in dedup:
@@ -273,19 +314,29 @@ def _finalize_table(unit, col_headers, rows, p_start, p_end):
             idx = 2
             while f"{k}#{idx}" in dedup:
                 idx += 1
-            dedup[f"{k}#{idx}"] = nums
-        else:
-            dedup[k] = nums
+            k = f"{k}#{idx}"
+        dedup[k] = nums
+        row_pages[k] = page
     return {
         'unit': unit,
         'columns': col_headers,
         'pages': [p_start, p_end],
         'rows': dedup,
+        'row_pages': row_pages,
     }
 
 
 def verify_identities(tables, require_parent=False):
     return fin.validate(tables, require_parent)
+
+
+def extract_tables(pdf, hits):
+    ordered = sorted(hits.items(), key=lambda kv: kv[1])
+    tables = {}
+    for i, (key, start_p) in enumerate(ordered):
+        next_p = ordered[i+1][1] if i+1 < len(ordered) else min(start_p+6,len(pdf)-1)
+        tables[key] = parse_single_statement(pdf, start_p, next_p, key)
+    return tables
 
 
 def cmd_statements(pdf, args):
@@ -294,12 +345,7 @@ def cmd_statements(pdf, args):
         print('未定位到三大财务主表（可能是扫描版 PDF，请用 render 命令转图后由视觉核对）。', file=sys.stderr)
         return 1
 
-    ordered = sorted(hits.items(), key=lambda kv: kv[1])
-    tables = {}
-    for i, (key, start_p) in enumerate(ordered):
-        next_p = ordered[i + 1][1] if i + 1 < len(ordered) else min(start_p + 6, len(pdf) - 1)
-        tables[key] = parse_single_statement(pdf, start_p, next_p, key)
-
+    tables = extract_tables(pdf, hits)
     require_parent = args.require_parent or '年度报告' in Path(args.pdf).stem
     checks = verify_identities(tables, require_parent)
     status = fin.overall(checks)

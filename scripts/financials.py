@@ -6,6 +6,9 @@ from datetime import datetime
 UNITS = {'元': 1, '千元': 1000, '万元': 10000, '百万元': 1000000, '亿元': 100000000}
 BS, IS, CF = '资产负债表', '利润表', '现金流量表'
 ALIASES = {
+    '年初现金及现金等价物余额': '期初现金及现金等价物余额',
+    '年末现金及现金等价物余额': '期末现金及现金等价物余额',
+    '现金及现金等价物净减少额': '现金及现金等价物净增加额',
     '购建固定资产、无形资产和其他长期资产所支付的现金': '购建固定资产、无形资产和其他长期资产支付的现金',
     '股东权益合计': '所有者权益合计',
     '负债和股东权益总计': '负债和所有者权益总计',
@@ -34,6 +37,7 @@ RULES = {
 def canonical(label):
     label = re.sub(r'^(?:[一二三四五六七八九十]+、|\d+[.．]|其中[：:]|[加减][：:])', '', label)
     label = re.sub(r'[（(](?:净亏损|亏损|损失|亏损总额)以.*$', '', label)
+    label = label.replace('（或股东权益）','').replace('活动使用的现金流量净额','活动产生的现金流量净额')
     return ALIASES.get(label, label)
 
 
@@ -114,6 +118,11 @@ def validate(tables, require_parent=False):
         inc, cash = (tables.get(scope+'_'+x) for x in [IS,CF])
         if inc and cash and inc['columns'] != cash['columns']:
             record(scope, '利润表与现金流量表期间不一致', 'UNVERIFIED')
+    for check in checks:
+        table = tables.get(check['table'], {})
+        row_pages = table.get('row_pages', {})
+        labels = [x.strip() for x in re.split(r' [=+-] ',check['rule'])]
+        check['pages'] = sorted({p for k,p in row_pages.items() if canonical(k) in labels}) or table.get('pages',[])
     return checks
 
 
@@ -153,7 +162,7 @@ def metrics(tables):
             '毛利率':ratio(difference(rev,get(inc,'营业成本')),rev),
             '净利率':ratio(profit,rev), '净现比':ratio(cfo,profit),
             '收现比':ratio(get(cf,'销售商品、提供劳务收到的现金'),rev),
-            '简化FCF_元':difference(cfo,capex),
+            '简化FCF_元':difference(cfo,abs(capex) if capex is not None else None),
             '现金流画像':''.join('+' if x>0 else '-' if x<0 else '0' for x in (cfo,cfi,cff)),
         })
     return out

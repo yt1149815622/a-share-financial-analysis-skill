@@ -1,5 +1,6 @@
 """CNINFO probe/list/get/periodic. See README for CLI and index format."""
 import argparse
+import http.client
 import hashlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -126,7 +127,7 @@ def download(adjunct, out):
             raise ValueError('非 PDF 或文件不完整')
         write_atomic(out, data)
         return True
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f'下载失败 {adjunct}: {exc}', file=sys.stderr)
         return False
 
@@ -187,6 +188,10 @@ def cmd_periodic(se_date, outdir, searchkey, code=None):
     selected = select_reports(issuer(rows, searchkey, code))
     if not selected:
         raise ValueError('未匹配到定期报告全文，请核对日期、分类及公告标题')
+    return download_selected(selected,outdir)
+
+
+def download_selected(selected, outdir):
     index = Path(outdir)/'reports.json'
     cache = json.loads(index.read_text('utf8')) if index.exists() else []
     for r in selected:

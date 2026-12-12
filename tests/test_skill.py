@@ -175,5 +175,140 @@ class LocalFilings(unittest.TestCase):
                                      [None,'84380.59'])
 
 
+
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        import analyze
+        import screen
+        self.a=analyze
+        self.s=screen
+        self.tables=sample()
+        for t in self.tables.values():
+            t.update(row_pages={k:1 for k in t['rows']},pages=[1,2])
+        self.tables['consolidated_利润表']['rows'].update({'营业收入':['100','70'],'营业成本':['50','30']})
+
+    def screen(self,task='standard',ind='gaming'):
+        return self.s.statements(self.tables,fin.validate(self.tables),task,{'industry':ind},'2025-annual')
+
+    def test_scope_and_chain(self):
+        self.assertEqual(set(self.screen('ratio')['metrics']),{'cash_ratio'})
+        self.assertFalse(self.screen('standard','banking')['metrics'])
+        self.assertNotIn('inventory',self.screen('deep','gaming')['metrics'])
+        self.tables['consolidated_资产负债表']['rows']['资产总计'][0]='99'
+        d=self.screen()
+        self.assertEqual(d['metrics']['debt'][0]['status'],'BLOCKED')
+        self.assertEqual(d['metrics']['debt'][1]['status'],'PASS')
+        self.assertEqual(d['metrics']['cash_ratio'][0]['status'],'PASS')
+        self.assertNotIn('debt_0',d['facts'])
+
+    def test_attribution(self):
+        result=self.screen()
+        bridge=result['bridges']['profit']
+        self.assertEqual(sum(x['delta'] for x in bridge['components'])+bridge['residual'],bridge['target']['delta'])
+        self.assertEqual(bridge['components'][0]['delta'],30)
+        self.assertIn('PL04',self.s.findings(result,{})[0]['signals'])
+        self.assertEqual(self.s.findings(result,{'保留意见':5})[0]['priority'],'P0')
+
+    def test_negative_capex(self):
+        t=self.tables['consolidated_现金流量表']
+        t['rows'][self.s.CAP]=['-5','12']
+        d=self.screen('cash')
+        self.assertEqual(d['metrics']['fcf'][0]['value'],'5')
+        self.assertEqual(d['bridges']['fcf']['资本开支贡献'],7)
+
+    def test_correction_rejected(self):
+        item=dict(sha256='a',reason='核实原文',page=1,table='consolidated_资产负债表',
+                  row='资产总计',column='期末余额',before='20',value='21')
+        self.assertRaises(ValueError,self.a.corrected,self.tables,[item],'b',2)
+        self.assertRaises(ValueError,self.a.corrected,self.tables,[item,item],'a',2)
+        new=self.a.corrected(self.tables,[item],'a',2)
+        self.assertEqual(new[item['table']]['rows'][item['row']][0],'21')
+        self.assertEqual(self.tables[item['table']]['rows'][item['row']][0],'20')
+
+    def test_report(self):
+        facts=self.screen()['facts']
+        self.assertIn('增加30.00元',self.a.render('{{revenue_change}}',facts))
+        self.assertRaises(ValueError,self.a.render,'{{fcf_0}}',facts)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'test.md'
+            path.write_text('{{revenue_change}}','utf8')
+            other=Path(tmp)/'report.md'
+            other.write_text('减少30.00元','utf8')
+            args=SimpleNamespace(render_report=path,check_report=other)
+            self.assertRaises(ValueError,self.a.report_check,args,facts)
+
+    def test_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            a=self.a.command().parse_args(['002555','--industry','gaming','--confirm','业务分部',
+                                            '--profile-pages','1','--verified-by','user'])
+            src=dict(sha256='abc',period='2024-annual',date='2025-04-19')
+            self.assertEqual(self.a.profile_for(a,root,['网络游戏'],src)['status'],'verified')
+            a=self.a.command().parse_args(['002555'])
+            self.assertEqual(self.a.profile_for(a,root,['网络游戏'],src)['status'],'verified')
+            src['sha256']='other'
+            self.assertEqual(self.a.profile_for(a,root,['重大资产重组'],src)['status'],'review_required')
+            a.industry='consumer'
+            self.assertEqual(self.a.profile_for(a,root,['白酒'],src)['industry'],'consumer')
+            self.assertEqual(self.a.read(root/'profile.json')['industry'],'gaming')
+
+    def test_offline_gate(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fc,'fetch',side_effect=AssertionError):
+            opts=['002555','--root',tmp,'--offline']
+            self.assertRaises(ValueError,self.a.run,self.a.command().parse_args(opts))
+            more=opts+['--pdf','absent.pdf','--as-of','2020-01-01','--disclosed','2021-01-01']
+            self.assertRaises(ValueError,self.a.run,self.a.command().parse_args(more))
+            self.assertFalse(self.a.run(self.a.command().parse_args(opts+['--plan']))[0]['network'])
+
+    def test_mutually_exclusive(self):
+        for args in [['--render-report','base.md','--corrections','edit.json'],
+                     ['--evidence','PL04','--render-report','base.md'],
+                     ['--plan','--check-report','bad.md']]:
+            self.assertRaises(ValueError,self.a.run,self.a.command().parse_args(['002555',*args]))
+
+    def test_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf=Path(tmp)/'raw.pdf'
+            pdf.write_bytes(b'%PDF mock')
+            opts=['002555','--root',tmp,'--pdf',str(pdf),'--offline']
+            folder=Path(tmp)/'002555'/fc.digest(pdf)
+            folder.mkdir(parents=True)
+            (folder/'checkpoint.json').write_text('{','utf8')
+            fake=unittest.mock.MagicMock()
+            fake.__len__.return_value=1
+            fake.__getitem__.return_value.get_textpage.return_value.get_text_range.return_value='002555 2024年年度报告'
+            with patch.object(parser.pdfium,'PdfDocument',return_value=fake), \
+                    patch.object(parser,'extract_tables',return_value=self.tables):
+                args=opts+['--from','parse','--disclosed','2025-04-19','--as-of','2025-04-30','--mode','profit']
+                self.a.run(self.a.command().parse_args(args))
+            with patch.object(parser.pdfium,'PdfDocument',side_effect=AssertionError):
+                result,_=self.a.run(self.a.command().parse_args(opts+['--resume']))
+            self.assertEqual(result['disclosed'],'2025-04-19')
+            self.assertEqual(result['route'],'profit')
+            self.assertEqual(self.a.read(folder.parent/'last.json')['as_of'],'2025-04-30')
+
+    def test_numeric_note_is_not_a_balance(self):
+        lines=['合并资产负债表','单位：元','项目 附注 期末余额 期初余额','其他流动资产 10 121.00']
+        def coords(tp,idx,line):
+            return list(zip(line.split(),[0,250,340,460],[50,280,380,500]))
+        with patch.object(parser,'extract_page_lines_with_x',
+                          return_value=([(line,0,line,None) for line in lines],'')), \
+                patch.object(parser,'token_x_positions',side_effect=coords):
+            t=parser.parse_single_statement([None],0,0,'consolidated_资产负债表')
+        self.assertEqual(t['rows']['其他流动资产'],['121.00',None])
+        self.assertEqual(t['row_pages']['其他流动资产'],1)
+
+    def test_candidates(self):
+        p=self.s.evidence(['应收账款及账龄\n经营性应收项目减少'],['AR01','CF02'])
+        self.assertEqual(set(p[1]),{'AR01','CF02'})
+
+    def test_missing_minority_is_not_zero(self):
+        self.tables['consolidated_利润表']['rows'].pop('少数股东损益')
+        self.assertEqual(fin.overall(fin.validate(self.tables)),'UNVERIFIED')
+        self.assertEqual(self.screen('ratio')['metrics']['cash_ratio'][0]['status'],'PASS')
+
+
 if __name__ == '__main__':
     unittest.main()
