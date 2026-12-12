@@ -309,6 +309,15 @@ class Workflow(unittest.TestCase):
         self.assertEqual(fin.overall(fin.validate(self.tables)),'UNVERIFIED')
         self.assertEqual(self.screen('ratio')['metrics']['cash_ratio'][0]['status'],'PASS')
 
+    def test_docs_hygiene(self):
+        import re
+        for rel in ('README.md', 'SKILL.md', 'references/cli-guide.md'):
+            text = (ROOT / rel).read_text('utf8')
+            self.assertNotIn('projects/tools', text, f'{rel} 包含本地工作区私有路径，请改用通用依赖安装说明')
+            for ref in re.findall(r'(?:scripts|resources|references|tests)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', text):
+                ref = ref.rstrip('.')
+                self.assertTrue((ROOT / ref).exists(), f'{rel} 引用的路径 {ref} 不存在，请同步更新文件路径')
+
 
 if __name__ == '__main__':
     unittest.main()

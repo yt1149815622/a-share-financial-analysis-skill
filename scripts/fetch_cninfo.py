@@ -1,4 +1,4 @@
-"""CNINFO probe/list/get/periodic. See README for CLI and index format."""
+"""CNINFO probe/list/get/periodic. See references/cli-guide.md for CLI and index format."""
 import argparse
 import http.client
 import hashlib
@@ -218,7 +218,7 @@ def main():
     COLUMN, a = p.column, p.args
     lo, hi = {'get':(2,2), 'list':(1,3), 'probe':(1,2), 'periodic':(3,3)}[p.cmd]
     if not lo <= len(a) <= hi:
-        parser.error('参数数量有误，见 README')
+        parser.error('参数数量有误，见 references/cli-guide.md')
     if p.cmd == 'get':
         return 0 if download(*a) else 2
     if p.cmd == 'periodic':
